@@ -1,0 +1,5 @@
+backup_*/
+rejected_*/
+__pycache__/
+*.pyc
+.DS_Store
