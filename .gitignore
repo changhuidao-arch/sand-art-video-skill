@@ -3,3 +3,8 @@ rejected_*/
 __pycache__/
 *.pyc
 .DS_Store
+.venv/
+/sand-20*/
+/portrait/*
+!/portrait/prompt.txt
+!/portrait/score.txt

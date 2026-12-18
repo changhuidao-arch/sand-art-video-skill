@@ -1,9 +1,10 @@
-"""Sand-art DEMO (~30 s): close-up portrait drawn with real sand-animation techniques on a back-lit glass table.
+"""Sand-art DEMO (48 s): close-up portrait drawn with real sand-animation techniques on a back-lit glass table.
 铺沙 (canvas pour) -> 抹 (palm sweep) -> 漏沙勾线 (skinny pour lines) -> 撒 (sprinkle darks) -> 擦 (finger rub)
 -> 划 (fingertip carve highlights).  Light only from below: sand = grains, the hand = its shadow.
 usage: sand_draw.py preview WORKDIR f1 f2 ...   (writes WORKDIR/prev_XXXX.png)
        sand_draw.py render  WORKDIR out.mp4      (video only; writes WORKDIR/log.json for sand_audio.py)
-WORKDIR must contain T.npy / M.npy / LINES.npy from sand_target.py"""
+WORKDIR must contain T.npy / M.npy / LINES.npy from sand_target.py.
+Optional strokes.json maps phase names to lists of strokes, each an array of [x, y] points."""
 import sys, json, math, subprocess
 import cv2, numpy as np
 from skimage.morphology import skeletonize
@@ -160,37 +161,54 @@ def tour_points(err_mask, spacing, start, maxpts):
     if curs: strokes.append(np.array(curs, np.float32))
     return strokes
 
-def schedule(strokes, start, nframes, lift_speedup=2.6):
-    """strokes -> per-frame (x, y, contact). each stroke: lifted travel to its start, then contact along it."""
-    segs = []; cur = np.array(start, np.float32)
-    for s in strokes:
-        segs.append((cur, s[0], False)); cur = s[0]
-        for p in s[1:]:
-            segs.append((cur, p, True)); cur = p
-    if not segs: return [(start[0], start[1], False)] * nframes, 0
-    cost = [np.linalg.norm(b - a) / (1 if c else lift_speedup) + (6 if not c else 0) for a, b, c in segs]
-    tot = sum(cost); v = tot / nframes
-    tl = np.cumsum([0] + cost) / v
-    out = []; k = 0
-    for f in range(nframes):
-        t = f + 1
-        while k < len(segs) - 1 and tl[k + 1] < t: k += 1
-        a, b, c = segs[k]; u = min(1, max(0, (t - tl[k]) / max(1e-6, tl[k + 1] - tl[k])))
-        if not c: u = u * u * (3 - 2 * u)
-        p = a + (b - a) * u; out.append((float(p[0]), float(p[1]), c))
-    xy = np.array([[o[0], o[1]] for o in out], np.float32)
-    xy = cv2.GaussianBlur(xy.reshape(-1, 1, 2), (1, 0), sigmaX=0, sigmaY=1.0).reshape(-1, 2)
-    return [(float(xy[i, 0]), float(xy[i, 1]), out[i][2]) for i in range(nframes)], v
+def schedule(strokes, start, nframes, change_pose=False):
+    """按笔分配时间。换笔走悬空弧线，起落笔减速，笔画间不做跨段平滑。"""
+    if not strokes:
+        return [(*start, False, 0.55)] * nframes, 0
+    # Keep the longest marks when there isn't time for every short fragment.
+    lengths = np.array([np.linalg.norm(np.diff(s, axis=0), axis=1).sum() for s in strokes])
+    keep = np.sort(np.argsort(-lengths, kind='stable')[:max(1, nframes // 9)])
+    paths = [strokes[i] for i in keep]
+    gaps = [np.linalg.norm(s[0] - p) for s, p in zip(paths, [start] + [s[-1] for s in paths])]
+    costs = np.column_stack((np.array(gaps) / 2.1 + 14, lengths[keep] + 18)).ravel()
+    transition = 6 if change_pose else 0
+    spare = nframes - 4 * len(paths) - transition
+    counts = 2 + np.diff(np.rint(np.r_[0, np.cumsum(costs)] * spare / costs.sum()).astype(int))
+    counts[0] += transition
+    out = []
+    cur = np.asarray(start)
+    for i, s in enumerate(paths):
+        travel, draw = counts[2*i:2*i+2]
+        delta = s[0] - cur
+        normal = np.array([-delta[1], delta[0]]) / max(1, gaps[i])
+        height = 1 if i == 0 and change_pose else min(1, 0.3 + gaps[i] / 420)
+        for u in np.arange(1, travel + 1) / (travel + 1):
+            arc = math.sin(math.pi * u)
+            p = cur + delta * (u*u*(3-2*u)) + normal * min(48, gaps[i]*0.115) * arc**2
+            out.append((*p, False, height * arc))
+        # Round corners inside the stroke only. Preserve the actual landing and release points.
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(s, axis=0), axis=1))]
+        samples = np.linspace(0, d[-1], max(2, int(d[-1] / 7)))
+        pts = np.column_stack([np.interp(samples, d, axis) for axis in s.T])
+        if len(pts) > 4:
+            pts = cv2.GaussianBlur(pts[:, None, :], (1, 0), 0, sigmaY=1.7, borderType=cv2.BORDER_REPLICATE)[:, 0]
+            pts[0], pts[-1] = s[0], s[-1]
+        u = np.linspace(0, 1, draw)
+        u += (0.76 + 0.12 * math.sin(i * 2.3)) * u*(1-u)*(2*u-1)
+        xy = np.column_stack([np.interp(u * d[-1], samples, axis) for axis in pts.T])
+        out.extend((x, y, True, 0.0) for x, y in xy)
+        cur = s[-1]
+    return out, costs.sum() / nframes
 
 # ---------------- timeline ----------------
 SEC = lambda s: int(round(s * FPS))
-PH = [('pour', 0.0, 3.2), ('sweep', 3.2, 9.5), ('skinny', 9.5, 15.0), ('hair', 15.0, 19.5), ('sprinkle', 19.5, 22.5),
-      ('rub', 22.5, 27.5), ('detail', 27.5, 36.5), ('carve', 36.5, 39.5), ('finish', 39.5, 41.0), ('hold', 41.0, 45.0)]
-T_FIN = 39.5
+PH = [('pour', 0.0, 4.0), ('sweep', 4.0, 12.5), ('skinny', 12.5, 18.0), ('hair', 18.0, 22.5), ('sprinkle', 22.5, 25.5),
+      ('rub', 25.5, 30.5), ('detail', 30.5, 39.5), ('carve', 39.5, 42.5), ('finish', 42.5, 44.0), ('hold', 44.0, 48.0)]
+T_FIN = 42.5
 OFF = np.array([2250.0, 1350.0])
-SHOULDER = np.array([2300.0, 1450.0])
+SHOULDER = np.array([2050.0, 2030.0])
 TOOL = dict(detail='finger', hair='pour', pour='pour', sweep='palm', skinny='pour', sprinkle='pour', rub='finger', carve='finger', finish='none', hold='none')
-POSE = dict(detail='point', hair='fist', pour='fist', sweep='flat', skinny='fist', sprinkle='fist', rub='point', carve='point', finish='point', hold='point')
+POSE = dict(detail='point', hair='fist', pour='fist', sweep='flat', skinny='pinch', sprinkle='pinch', rub='pair', carve='point', finish='point', hold='point')
 
 def initial_D():
     # the artist has already laid sand on the left part of the glass; the rest is still bare light
@@ -201,96 +219,105 @@ def initial_D():
     sp = (rng.uniform(0, 1, (H, W)) < 0.01 * np.clip((edge + 260 - xx) / 260, 0, 1)) * rng.uniform(0.1, 0.4, (H, W))
     return (D + sp).astype(np.float32)
 
-def simulate(cb):
-    D = initial_D(); hxy = np.array([980.0, 160.0]); h = 0.6
+def simulate(cb, hand):
+    D = initial_D(); hxy = np.array([820.0, 115.0]); h = 0.6
+    # Optional hand-directed strokes for a specific composition, in canvas pixels.
+    path = os.path.join(WORK, 'strokes.json')
+    directed = {}
+    if os.path.isfile(path):
+        with open(path, encoding='utf-8') as stream:
+            directed = json.load(stream)
     pose, prev, mix = 'fist', 'fist', 1.0; log = []; f = 0
     for name, t0, t1 in PH:
         n = SEC(t1) - SEC(t0)
         prm = {}
         if name == 'pour':
             strokes = []
-            for i, y in enumerate(np.arange(80, 1100, 150)):
-                xs = np.linspace(680, 1990, 11)
-                s = np.stack([xs, y + 20 * np.sin(xs / 150 + i)], 1).astype(np.float32)
+            for i, y in enumerate([115, 390, 667, 945]):
+                xs = np.linspace(662, 1915, 11)
+                s = np.stack([xs, y + 39 * np.sin(xs / 337 + i)], 1).astype(np.float32)
                 strokes.append(s if i % 2 == 0 else s[::-1])
             # join into one continuous pour
             strokes = [np.vstack(strokes)]
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=BASE, r=125, s=0.45, mode='add', flat=True, speck=0.002)
+            prm = dict(tgt=BASE, r=202, s=0.56, mode='add', flat=True, speck=0.002)
         elif name == 'sweep':
             sw = np.minimum(T10 + 0.04, BASE)
             mk = (BASE - T10) > 0.12
             mk = cv2.morphologyEx(mk.astype(np.uint8), cv2.MORPH_OPEN, np.ones((25, 25), np.uint8)) > 0
-            strokes = raster_strokes(mk, 52, 28)
+            strokes = raster_strokes(mk, 99, 28)
             strokes = order_strokes(strokes, hxy)
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=sw, r=72, s=0.5, dep=0.2, mode='remove', flat=True)
+            prm = dict(tgt=sw, r=118, s=0.60, dep=0.12, mode='remove', flat=True, halo=(1.55, 0.32, T10))
         elif name == 'skinny':
             dark = (LINES > 0.3) & PERS & (T - D > 0.12)
             strokes = order_strokes(trace_skeleton(dark, 14), hxy, budget=n * 17)
-            plan, v = schedule(strokes, hxy, n, 3.0)
-            prm = dict(tgt=T, r=4.5, s=0.55, mode='add', speck=0.004, halo=(8.0, 0.04, T2))
+            prm = dict(tgt=T, r=6, s=0.62, mode='add', speck=0.004, halo=(11.0, 0.25, T2))
         elif name == 'hair':   # 漏沙: fill the dark masses (hair, shadows) with a stream from the fist
             mk = ((T10 - D) > 0.10) & (M > 0.3)
             mk = cv2.morphologyEx(mk.astype(np.uint8), cv2.MORPH_OPEN, np.ones((15, 15), np.uint8)) > 0
-            strokes = order_strokes(raster_strokes(mk, 26, -35), hxy)
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=cv2.GaussianBlur(T, (0, 0), 4.0), r=24, s=0.5, mode='add', speck=0.003, halo=(2.5, 0.06, T10))
+            strokes = order_strokes(raster_strokes(mk, 40, -35), hxy)
+            prm = dict(tgt=cv2.GaussianBlur(T, (0, 0), 4.0), r=38, s=0.60, mode='add', speck=0.003, halo=(3.1, 0.37, T2))
         elif name == 'sprinkle':
             em = ((T2 - D) > 0.09) & (M > 0.3)
             em = cv2.morphologyEx(em.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
             strokes = tour_points(em, 16, hxy, int(n * 20 / 16))
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=T2, r=15, s=0.45, mode='add', speck=0.003, halo=(3.5, 0.05, T2))
+            prm = dict(tgt=T2, r=19, s=0.54, mode='add', speck=0.003, halo=(5.5, 0.39, T2))
         elif name == 'rub':
             em = ((D - T2) > 0.09) & _near
             em = cv2.morphologyEx(em.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
             strokes = tour_points(em, 13, hxy, int(n * 20 / 13))
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=T2, r=13, s=0.5, dep=0.25, mode='remove', halo=(6.0, 0.15, T2))
+            prm = dict(tgt=T2, r=19, s=0.6, dep=0.28, mode='remove', halo=(6.5, 0.40, T2))
         elif name == 'detail':   # 点/擦: fingertip works over every spot still off, pushing and pulling grains
             em = (np.abs(cv2.GaussianBlur(T, (0, 0), 1.5) - D) > 0.06) & (M > 0.2)
             em = cv2.morphologyEx(em.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
-            strokes = tour_points(em, 55, hxy, 100000)
-            strokes = [np.vstack(strokes)] if strokes else strokes   # one continuous wandering stroke
-            plan, v = schedule(strokes, hxy, n)
-            prm = dict(tgt=cv2.GaussianBlur(T, (0, 0), 1.0), r=10, s=0.6, dep=0.05, mode='both', halo=(9.0, 0.30, T))
+            strokes = tour_points(em, 55, hxy, 120)
+            prm = dict(tgt=cv2.GaussianBlur(T, (0, 0), 1.0), r=10, s=0.6, dep=0.05, mode='both', halo=(10.5, 0.52, T))
         elif name == 'carve':
-            bright = ((cv2.GaussianBlur(T, (0, 0), 4) - T) > 0.10) & PERS & (D - T > 0.08)
+            highlights = (cv2.GaussianBlur(T, (0, 0), 4) - T) * PERS
+            bright = (highlights > 0.10) & (D - T > 0.08)
             strokes = order_strokes(trace_skeleton(bright, 12), hxy, budget=n * 16)
-            plan, v = schedule(strokes, hxy, n, 3.0)
-            prm = dict(tgt=T, r=4.0, s=0.6, dep=0.55, mode='remove', halo=(9.0, 0.05, T))
+            if not strokes and name not in directed:
+                strokes = order_strokes(trace_skeleton(highlights > 0.05, 10), hxy, budget=n * 12)
+            prm = dict(tgt=T, r=5, s=0.68, dep=0.45, mode='remove', halo=(10.0, 0.40, T))
         elif name == 'finish':
             res = np.abs(T - D); print(f'residual before settle: mean {res.mean():.4f} p95 {np.percentile(res, 95):.3f}', file=sys.stderr)
             plan = []
             for i in range(n):
                 u = min(1, i / (n * 0.8)); u = u * u * (3 - 2 * u); p = hxy + (OFF - hxy) * u
-                plan.append((p[0], p[1], False))
+                plan.append((p[0], p[1], False, min(1.0, i / 9)))
             v = 0; prm = dict(settle=0.022)
         else:
-            plan = [(OFF[0], OFF[1], False)] * n; v = 0; prm = dict(settle=0.01)
+            plan = [(OFF[0], OFF[1], False, 1.0)] * n; v = 0; prm = dict(settle=0.01)
+        if 'tgt' in prm:
+            if name in directed:
+                strokes = [np.array(s, np.float32) for s in directed[name]]
+            plan, v = schedule(strokes, hxy, n, POSE[name] != pose)
         if v: print(f'{name}: {n} frames, {v:.1f} px/frame', file=sys.stderr)
 
         for i in range(n):
-            x, y, c = plan[i]
+            x, y, c, h = plan[i]
             if POSE[name] != pose: prev, pose, mix = pose, POSE[name], 0.0
             mix = min(1.0, mix + 1 / 7)
-            h += ((0.0 if c else 1.0) - h) * 0.35
             nxy = np.array([x, y], np.float32); moved = 0.0
-            if c and h < 0.5 and 'tgt' in prm:
-                seg = nxy - hxy; L = float(np.linalg.norm(seg))
+            hand.update(nxy, h, pose, f / FPS)
+            if c:
+                # Touch down at the new mark, never drag sand across the gap.
+                last = hxy if i and plan[i - 1][2] else nxy
+                seg = nxy - last; L = float(np.linalg.norm(seg))
                 steps = max(1, int(math.ceil(L / max(1.0, prm['r'] / 3))))
+                offsets = hand.pad_offsets() if pose == 'pair' else [np.zeros(2)]
+                pressure = .65 + .35 * hand.press
                 for k in range(1, steps + 1):
-                    q = hxy + seg * (k / steps)
-                    moved += brush(D, prm['tgt'], q[0], q[1], prm['r'], prm['s'], prm.get('dep', 0), prm.get('mode', 'both'),
-                                   prm.get('flat', False), prm.get('speck', 0))
+                    for offset in offsets:
+                        q = last + seg * (k / steps) + offset
+                        moved += brush(D, prm['tgt'], q[0], q[1], prm['r'], prm['s'] * pressure, prm.get('dep', 0),
+                                       prm.get('mode', 'both'), prm.get('flat', False), prm.get('speck', 0))
                 if 'halo' in prm:   # the hand also tidies the sand right around where it works
                     hr, hs, ht = prm['halo']
                     brush(D, ht, nxy[0], nxy[1], prm['r'] * hr, hs, 0.0, 'both')
             if 'settle' in prm:
                 D += (T - D) * prm['settle']
             spd = float(np.linalg.norm(nxy - hxy)); hxy = nxy
-            log.append(dict(f=f, phase=name, tool=TOOL[name], contact=bool(c and h < 0.5), speed=spd, x=float(x), y=float(y)))
+            log.append(dict(f=f, phase=name, tool=TOOL[name], contact=c, speed=spd, x=float(x), y=float(y)))
             cb(f, D, hxy, h, pose, prev, mix, name)
             f += 1
     return log
@@ -322,7 +349,7 @@ class Renderer:
         t = f / FPS
         Dn = np.maximum(D, 0)
         thin = np.clip(Dn * 6, 0, 1)
-        Deff = Dn * (1 + 0.32 * self.G + 0.12 * self.G2) + 0.22 * self.DOT * thin * np.clip(1 - Dn * 2, 0, 1)
+        Deff = Dn * (1 + 0.245 * self.G + 0.10 * self.G2) + 0.22 * self.DOT * thin * np.clip(1 - Dn * 2, 0, 1)
         np.maximum(Deff, 0, out=Deff)
         trans = np.exp(-Deff[..., None] * self.absorb[None, None, :])
         hx = W * (0.55 + 0.18 * math.sin(t * 0.21)); hy = H * (0.45 + 0.12 * math.cos(t * 0.17))
@@ -361,14 +388,14 @@ if __name__ == '__main__':
     if sys.argv[1] == 'preview':
         want = set(int(a) for a in sys.argv[3:])
         def cb(f, D, xy, h, pose, prev, mix, phase):
-            R.hand.update(xy, h, pose, f / FPS)
             if f in want: cv2.imwrite(os.path.join(WORK, f'prev_{f:04d}.png'), R.frame(f, D, xy, h, pose, prev, mix, phase))
-        simulate(cb)
+        simulate(cb, R.hand)
     else:
         p = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}', '-r', str(FPS),
                               '-i', '-', '-c:v', 'libx264', '-preset', 'medium', '-crf', '16', '-pix_fmt', 'yuv420p', sys.argv[3]], stdin=subprocess.PIPE)
         def cb(f, D, xy, h, pose, prev, mix, phase):
-            R.hand.update(xy, h, pose, f / FPS)
             p.stdin.write(R.frame(f, D, xy, h, pose, prev, mix, phase).tobytes())
-        log = simulate(cb); p.stdin.close(); p.wait()
+        log = simulate(cb, R.hand); p.stdin.close()
+        if p.wait():
+            raise subprocess.CalledProcessError(p.returncode, p.args)
         json.dump(log, open(os.path.join(WORK, 'log.json'), 'w'))
